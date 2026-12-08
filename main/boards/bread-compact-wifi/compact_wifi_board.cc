@@ -1,3 +1,4 @@
+#include <esp_timer.h>
 #include "wifi_board.h"
 #include "codecs/no_audio_codec.h"
 #include "display/oled_display.h"
@@ -150,6 +151,129 @@ private:
     // 物联网初始化，逐步迁移到 MCP 协议
     void InitializeTools() {
         static LampController lamp(LAMP_GPIO);
+        // 1. Khởi tạo 6 chân GPIO (4 đèn + 2 quạt) ở trạng thái TẮT (0)
+static const gpio_num_t kLampPins[4] = {LAMP_1_GPIO, LAMP_2_GPIO, LAMP_3_GPIO, LAMP_4_GPIO};
+static const gpio_num_t kFanPins[2]  = {FAN_1_GPIO, FAN_2_GPIO};
+
+for (int i = 0; i < 4; i++) {
+    gpio_reset_pin(kLampPins[i]);
+    gpio_set_direction(kLampPins[i], GPIO_MODE_OUTPUT);
+    gpio_set_level(kLampPins[i], 0);
+}
+for (int i = 0; i < 2; i++) {
+    gpio_reset_pin(kFanPins[i]);
+    gpio_set_direction(kFanPins[i], GPIO_MODE_OUTPUT);
+    gpio_set_level(kFanPins[i], 0);
+}
+
+// Cấu trúc dữ liệu xử lý hẹn giờ chạy ngầm (One-shot timer)
+struct DeviceTimerTask {
+    gpio_num_t pin;
+    int target_state;
+    esp_timer_handle_t timer_handle;
+};
+
+auto schedule_gpio_action = [](gpio_num_t pin, bool state, int delay_seconds) {
+    if (delay_seconds <= 0) {
+        gpio_set_level(pin, state ? 1 : 0);
+        return;
+    }
+    auto* task = new DeviceTimerTask{pin, state ? 1 : 0, nullptr};
+    esp_timer_create_args_t timer_args = {
+        .callback = [](void* arg) {
+            auto* t = static_cast<DeviceTimerTask*>(arg);
+            gpio_set_level(t->pin, t->target_state);
+            esp_timer_delete(t->timer_handle);
+            delete t;
+        },
+        .arg = task,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "dev_timer"
+    };
+    if (esp_timer_create(&timer_args, &task->timer_handle) == ESP_OK) {
+        esp_timer_start_once(task->timer_handle, (uint64_t)delay_seconds * 1000000ULL);
+    } else {
+        delete task;
+    }
+};
+
+auto& mcp_server = McpServer::GetInstance();
+
+// 2. Công cụ điều khiển & hẹn giờ từng ĐÈN (Có ánh xạ tên gợi nhớ)
+mcp_server.AddTool("self.lamp.control",
+    "Bật hoặc tắt một đèn cụ thể theo tên gọi hoặc số thứ tự (1-4), hỗ trợ hẹn giờ (delay_seconds). "
+    "Danh sách ánh xạ tên đèn: "
+    "1 = đèn phòng khách (đèn chính, đèn trần); "
+    "2 = đèn bàn (đèn làm việc, đèn học); "
+    "3 = đèn ngủ (đèn đầu giường); "
+    "4 = đèn hành lang (đèn ban công, đèn bếp). "
+    "Tham số: index (1-4), state (true=bật, false=tắt), delay_seconds (số giây trì hoãn, mặc định 0).",
+    PropertyList({
+        Property("index", kPropertyTypeInteger, 1, 4),
+        Property("state", kPropertyTypeBoolean),
+        Property("delay_seconds", kPropertyTypeInteger, 0, 0, 86400)
+    }),
+    [schedule_gpio_action](const PropertyList& properties) -> ReturnValue {
+        int index = properties["index"].value<int>();
+        bool state = properties["state"].value<bool>();
+        int delay = properties["delay_seconds"].value<int>();
+        schedule_gpio_action(kLampPins[index - 1], state, delay);
+        return true;
+    });
+
+// 3. Công cụ điều khiển & hẹn giờ TẤT CẢ ĐÈN
+mcp_server.AddTool("self.lamp.control_all",
+    "Bật hoặc tắt toàn bộ 4 đèn cùng lúc, có hỗ trợ hẹn giờ (delay_seconds). "
+    "Tham số: state (true=bật tất cả, false=tắt tất cả), delay_seconds (mặc định 0).",
+    PropertyList({
+        Property("state", kPropertyTypeBoolean),
+        Property("delay_seconds", kPropertyTypeInteger, 0, 0, 86400)
+    }),
+    [schedule_gpio_action](const PropertyList& properties) -> ReturnValue {
+        bool state = properties["state"].value<bool>();
+        int delay = properties["delay_seconds"].value<int>();
+        for (int i = 0; i < 4; i++) {
+            schedule_gpio_action(kLampPins[i], state, delay);
+        }
+        return true;
+    });
+
+// 4. Công cụ điều khiển & hẹn giờ từng QUẠT (Có ánh xạ tên gợi nhớ)
+mcp_server.AddTool("self.fan.control",
+    "Bật hoặc tắt một quạt cụ thể theo tên gọi hoặc số thứ tự (1-2), hỗ trợ hẹn giờ (delay_seconds). "
+    "Danh sách ánh xạ tên quạt: "
+    "1 = quạt phòng khách (quạt đứng, quạt cây); "
+    "2 = quạt phòng ngủ (quạt treo tường, quạt giường). "
+    "Tham số: index (1-2), state (true=bật, false=tắt), delay_seconds (mặc định 0).",
+    PropertyList({
+        Property("index", kPropertyTypeInteger, 1, 2),
+        Property("state", kPropertyTypeBoolean),
+        Property("delay_seconds", kPropertyTypeInteger, 0, 0, 86400)
+    }),
+    [schedule_gpio_action](const PropertyList& properties) -> ReturnValue {
+        int index = properties["index"].value<int>();
+        bool state = properties["state"].value<bool>();
+        int delay = properties["delay_seconds"].value<int>();
+        schedule_gpio_action(kFanPins[index - 1], state, delay);
+        return true;
+    });
+
+// 5. Công cụ điều khiển & hẹn giờ TẤT CẢ QUẠT
+mcp_server.AddTool("self.fan.control_all",
+    "Bật hoặc tắt toàn bộ 2 quạt cùng lúc, có hỗ trợ hẹn giờ (delay_seconds). "
+    "Tham số: state (true=bật tất cả, false=tắt tất cả), delay_seconds (mặc định 0).",
+    PropertyList({
+        Property("state", kPropertyTypeBoolean),
+        Property("delay_seconds", kPropertyTypeInteger, 0, 0, 86400)
+    }),
+    [schedule_gpio_action](const PropertyList& properties) -> ReturnValue {
+        bool state = properties["state"].value<bool>();
+        int delay = properties["delay_seconds"].value<int>();
+        for (int i = 0; i < 2; i++) {
+            schedule_gpio_action(kFanPins[i], state, delay);
+        }
+        return true;
+    });
     }
 
 public:
